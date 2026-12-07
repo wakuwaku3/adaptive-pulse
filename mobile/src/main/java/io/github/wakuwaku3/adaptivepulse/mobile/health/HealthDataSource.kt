@@ -2,6 +2,8 @@ package io.github.wakuwaku3.adaptivepulse.mobile.health
 
 import android.content.Context
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
@@ -94,7 +96,10 @@ class HealthDataSource(private val context: Context) {
     suspend fun readLatestWeightKgBefore(end: ZonedDateTime): Double? {
         val hc = client ?: return null
         val granted = grantedPermissions()
-        return readLatestEver(hc, granted, end, WeightRecord::class, ReadFailures()) { it.weight.inKilograms }
+        val failures = ReadFailures()
+        val value = readLatestEver(hc, granted, end, WeightRecord::class, failures) { it.weight.inKilograms }
+        check(!failures.any) { "Health Connect weight read failed" }
+        return value
     }
 
     /**
@@ -120,7 +125,7 @@ class HealthDataSource(private val context: Context) {
         val granted = grantedPermissions()
         if (HealthPermission.getReadPermission(HeartRateRecord::class) !in granted) return emptyList()
         val range = TimeRangeFilter.between(from.toInstant(), to.toInstant())
-        return runCatching {
+        return syncResult {
             hc.readRecords(ReadRecordsRequest(HeartRateRecord::class, range)).records.flatMap { rec ->
                 val origin = rec.metadata.dataOrigin.packageName
                 rec.samples.map { sample ->
@@ -131,7 +136,7 @@ class HealthDataSource(private val context: Context) {
                     )
                 }
             }
-        }.onFailure { Log.w(TAG, "HC HR samples 読み込み失敗", it) }.getOrElse { emptyList() }
+        }.onFailure { SyncDiagnostics.record(context, "HC HR samples 読み込み失敗", it) }.getOrThrow()
     }
 
     suspend fun readVitalSamples(from: ZonedDateTime, to: ZonedDateTime): List<VitalSample> {
@@ -139,8 +144,9 @@ class HealthDataSource(private val context: Context) {
         val granted = grantedPermissions()
         val range = TimeRangeFilter.between(from.toInstant(), to.toInstant())
         val out = mutableListOf<VitalSample>()
+        var failed = false
         if (HealthPermission.getReadPermission(OxygenSaturationRecord::class) in granted) {
-            runCatching {
+            syncResult {
                 hc.readRecords(ReadRecordsRequest(OxygenSaturationRecord::class, range)).records.forEach { rec ->
                     out += VitalSample(
                         timestampMs = rec.time.toEpochMilli(),
@@ -149,10 +155,10 @@ class HealthDataSource(private val context: Context) {
                         sourcePackage = rec.metadata.dataOrigin.packageName,
                     )
                 }
-            }.onFailure { Log.w(TAG, "HC SpO2 読み込み失敗", it) }
+            }.onFailure { SyncDiagnostics.record(context, "HC SpO2 読み込み失敗", it); failed = true }
         }
         if (HealthPermission.getReadPermission(RespiratoryRateRecord::class) in granted) {
-            runCatching {
+            syncResult {
                 hc.readRecords(ReadRecordsRequest(RespiratoryRateRecord::class, range)).records.forEach { rec ->
                     out += VitalSample(
                         timestampMs = rec.time.toEpochMilli(),
@@ -161,10 +167,10 @@ class HealthDataSource(private val context: Context) {
                         sourcePackage = rec.metadata.dataOrigin.packageName,
                     )
                 }
-            }.onFailure { Log.w(TAG, "HC RespiratoryRate 読み込み失敗", it) }
+            }.onFailure { SyncDiagnostics.record(context, "HC RespiratoryRate 読み込み失敗", it); failed = true }
         }
         if (HealthPermission.getReadPermission(SkinTemperatureRecord::class) in granted) {
-            runCatching {
+            syncResult {
                 hc.readRecords(ReadRecordsRequest(SkinTemperatureRecord::class, range)).records.forEach { rec ->
                     // SkinTemperatureRecord は baseline からの差分を deltas として持つ。
                     // 最新の delta の値 (摂氏) を1サンプルとして使う (各 record の代表値)。
@@ -176,8 +182,9 @@ class HealthDataSource(private val context: Context) {
                         sourcePackage = rec.metadata.dataOrigin.packageName,
                     )
                 }
-            }.onFailure { Log.w(TAG, "HC SkinTemperature 読み込み失敗", it) }
+            }.onFailure { SyncDiagnostics.record(context, "HC SkinTemperature 読み込み失敗", it); failed = true }
         }
+        check(!failed) { "Health Connect vital sample read failed" }
         return out
     }
 
@@ -218,11 +225,11 @@ class HealthDataSource(private val context: Context) {
                 ),
             ),
         )
-        return runCatching {
+        return syncResult {
             hc.insertRecords(listOf(record))
             Log.i(TAG, "HC total write OK: $date (${tdeeKcal.roundToInt()} kcal)")
             true
-        }.onFailure { Log.w(TAG, "HC total write 失敗: $date", it) }.getOrDefault(false)
+        }.onFailure { SyncDiagnostics.record(context, "HC total write 失敗: $date", it) }.getOrDefault(false)
     }
 
     suspend fun readExerciseSessions(from: ZonedDateTime, to: ZonedDateTime): List<ExerciseSessionData> {
@@ -230,7 +237,7 @@ class HealthDataSource(private val context: Context) {
         val granted = grantedPermissions()
         if (HealthPermission.getReadPermission(ExerciseSessionRecord::class) !in granted) return emptyList()
         val range = TimeRangeFilter.between(from.toInstant(), to.toInstant())
-        return runCatching {
+        return syncResult {
             hc.readRecords(ReadRecordsRequest(ExerciseSessionRecord::class, range)).records.map { rec ->
                 ExerciseSessionData(
                     id = rec.metadata.id,
@@ -241,7 +248,7 @@ class HealthDataSource(private val context: Context) {
                     sourcePackage = rec.metadata.dataOrigin.packageName,
                 )
             }
-        }.onFailure { Log.w(TAG, "HC ExerciseSession 読み込み失敗", it) }.getOrElse { emptyList() }
+        }.onFailure { SyncDiagnostics.record(context, "HC ExerciseSession 読み込み失敗", it) }.getOrThrow()
     }
 
     private suspend fun readDay(
@@ -288,11 +295,11 @@ class HealthDataSource(private val context: Context) {
             }
         }
         val agg = if (aggregateMetrics.isNotEmpty()) {
-            runCatching {
+            syncResult {
                 hc.aggregate(AggregateRequest(metrics = aggregateMetrics, timeRangeFilter = range))
             }.onFailure {
                 failures.any = true
-                Log.w(TAG, "HC aggregate 失敗: $date", it)
+                SyncDiagnostics.record(context, "HC aggregate 失敗: $date", it)
             }.getOrNull()
         } else null
 
@@ -360,7 +367,7 @@ class HealthDataSource(private val context: Context) {
             extract: (T) -> Double,
         ) {
             if (HealthPermission.getReadPermission(type) !in granted) return
-            runCatching {
+            syncResult {
                 hc.readRecords(ReadRecordsRequest(type, range)).records
                     .groupBy { it.metadata.dataOrigin.packageName }
                     .forEach { (origin, list) ->
@@ -369,7 +376,7 @@ class HealthDataSource(private val context: Context) {
                     }
             }.onFailure {
                 failures.any = true
-                Log.w(TAG, "HC breakdown 失敗: $metricKey", it)
+                SyncDiagnostics.record(context, "HC breakdown 失敗: $metricKey", it)
             }
         }
 
@@ -394,7 +401,7 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): HrStats? {
         if (HealthPermission.getReadPermission(HeartRateRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             val bpms = hc.readRecords(ReadRecordsRequest(HeartRateRecord::class, range))
                 .records.flatMap { it.samples }.map { it.beatsPerMinute.toInt() }
             if (bpms.isEmpty()) null else HrStats(
@@ -404,7 +411,7 @@ class HealthDataSource(private val context: Context) {
             )
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC HR 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC HR 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -415,13 +422,13 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): Pair<Double, Double>? {
         if (HealthPermission.getReadPermission(OxygenSaturationRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             val values = hc.readRecords(ReadRecordsRequest(OxygenSaturationRecord::class, range))
                 .records.map { it.percentage.value }
             if (values.isEmpty()) null else (values.average() to values.min())
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC SpO2 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC SpO2 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -432,13 +439,13 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): Double? {
         if (HealthPermission.getReadPermission(RespiratoryRateRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             val values = hc.readRecords(ReadRecordsRequest(RespiratoryRateRecord::class, range))
                 .records.map { it.rate }
             if (values.isEmpty()) null else values.average()
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC RespiratoryRate 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC RespiratoryRate 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -449,14 +456,14 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): Double? {
         if (HealthPermission.getReadPermission(SkinTemperatureRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             // baseline からの delta (摂氏) の中央値を 1 日の代表値とする
             val deltas = hc.readRecords(ReadRecordsRequest(SkinTemperatureRecord::class, range))
                 .records.flatMap { it.deltas }.map { it.delta.inCelsius }
             if (deltas.isEmpty()) null else deltas.sorted()[deltas.size / 2]
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC SkinTemperature 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC SkinTemperature 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -467,12 +474,12 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): Int? {
         if (HealthPermission.getReadPermission(RestingHeartRateRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             hc.readRecords(ReadRecordsRequest(RestingHeartRateRecord::class, range))
                 .records.lastOrNull()?.beatsPerMinute?.toInt()
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC RHR 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC RHR 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -483,13 +490,13 @@ class HealthDataSource(private val context: Context) {
         failures: ReadFailures,
     ): Double? {
         if (HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class) !in granted) return null
-        return runCatching {
+        return syncResult {
             val list = hc.readRecords(ReadRecordsRequest(HeartRateVariabilityRmssdRecord::class, range))
                 .records.map { it.heartRateVariabilityMillis }
             if (list.isEmpty()) null else list.average()
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC HRV 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC HRV 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -502,14 +509,14 @@ class HealthDataSource(private val context: Context) {
     ): Long? {
         if (HealthPermission.getReadPermission(SleepSessionRecord::class) !in granted) return null
         val window = sleepWindow(date, zone)
-        return runCatching {
+        return syncResult {
             val total = hc.readRecords(ReadRecordsRequest(SleepSessionRecord::class, window))
                 .records
                 .sumOf { (it.endTime.toEpochMilli() - it.startTime.toEpochMilli()) / 60_000.0 }
             if (total <= 0.0) null else total.roundToLong()
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC sleep 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC sleep 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -523,7 +530,7 @@ class HealthDataSource(private val context: Context) {
     ): Long? {
         if (HealthPermission.getReadPermission(SleepSessionRecord::class) !in granted) return null
         val window = sleepWindow(date, zone)
-        return runCatching {
+        return syncResult {
             val total = hc.readRecords(ReadRecordsRequest(SleepSessionRecord::class, window))
                 .records
                 .flatMap { it.stages }
@@ -532,7 +539,7 @@ class HealthDataSource(private val context: Context) {
             if (total <= 0.0) null else total.roundToLong()
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC sleep stage 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC sleep stage 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -551,11 +558,11 @@ class HealthDataSource(private val context: Context) {
         extract: (T) -> Double,
     ): Double? {
         if (HealthPermission.getReadPermission(type) !in granted) return null
-        return runCatching {
+        return syncResult {
             hc.readRecords(ReadRecordsRequest(type, range)).records.lastOrNull()?.let(extract)
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC ${type.simpleName} 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC ${type.simpleName} 読み込み失敗", it)
         }.getOrNull()
     }
 
@@ -569,12 +576,12 @@ class HealthDataSource(private val context: Context) {
         extract: (T) -> Double,
     ): Double? {
         if (HealthPermission.getReadPermission(type) !in granted) return null
-        return runCatching {
+        return syncResult {
             hc.readRecords(ReadRecordsRequest(type, TimeRangeFilter.before(before.toInstant())))
                 .records.lastOrNull()?.let(extract)
         }.onFailure {
             failures.any = true
-            Log.w(TAG, "HC ${type.simpleName} 読み込み失敗", it)
+            SyncDiagnostics.record(context, "HC ${type.simpleName} 読み込み失敗", it)
         }.getOrNull()
     }
 

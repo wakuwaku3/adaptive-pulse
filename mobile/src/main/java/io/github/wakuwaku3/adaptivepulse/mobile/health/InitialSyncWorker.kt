@@ -2,6 +2,11 @@ package io.github.wakuwaku3.adaptivepulse.mobile.health
 
 import android.content.Context
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.github.wakuwaku3.adaptivepulse.mobile.store.DashboardRepository
@@ -35,9 +40,26 @@ class InitialSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        SyncDiagnostics.record(applicationContext, "initial_start attempt=$runAttemptCount id=$id")
+        try {
+            val result = withTimeoutOrNull(8 * 60_000L) {
+                DashboardSyncManager.syncMutex.withLock { sync() }
+            } ?: Result.retry().also { SyncDiagnostics.record(applicationContext, "initial_timeout id=$id") }
+            SyncDiagnostics.record(applicationContext, "initial_end result=${result.javaClass.simpleName} id=$id")
+            return result
+        } catch (e: CancellationException) {
+            SyncDiagnostics.record(applicationContext, "initial_cancelled id=$id", e)
+            throw e
+        } catch (e: Exception) {
+            SyncDiagnostics.record(applicationContext, "initial_failed id=$id", e)
+            return Result.retry()
+        }
+    }
+
+    private suspend fun sync(): Result {
         val source = HealthDataSource(applicationContext)
         if (!source.available || source.grantedPermissions().isEmpty()) {
-            Log.i(TAG, "HC 不可 or 権限なし → initial sync skip")
+            SyncDiagnostics.record(applicationContext, "initial_health_unavailable_or_permissions_missing")
             return Result.success()
         }
         val repo = DashboardRepository(applicationContext)
@@ -55,22 +77,23 @@ class InitialSyncWorker(
         var ok = 0
         var failed = 0
         var skipped = 0
-        (0 until DashboardSyncManager.INITIAL_WINDOW_DAYS).forEach { offset ->
+        for (offset in 0 until DashboardSyncManager.INITIAL_WINDOW_DAYS) {
             val day = today.minusDays(offset.toLong())
             val dayStr = day.toString()
             if (offset >= DashboardSyncManager.NORMAL_WINDOW_DAYS && dayStr in cachedDates) {
                 skipped++
-                return@forEach
+                continue
             }
             val daySessions = sessionsByDate[dayStr].orEmpty()
-            runCatching {
+            val success = syncResult {
                 repo.syncDay(day, includeTimeSeries = false, appSessionsForDate = daySessions)
+            }.onFailure { SyncDiagnostics.record(applicationContext, "initial_day_failed date=$day", it) }
+                .getOrDefault(false)
+            if (success) ok++ else {
+                failed++
+                SyncDiagnostics.record(applicationContext, "initial_day_incomplete date=$day")
+                break
             }
-                .onSuccess { ok++ }
-                .onFailure {
-                    failed++
-                    Log.w(TAG, "initial syncDay 失敗: $day", it)
-                }
         }
         Log.i(TAG, "initial sync 完了 mode=$mode ok=$ok failed=$failed skipped=$skipped")
 
@@ -78,9 +101,9 @@ class InitialSyncWorker(
         // 行単位の uploadedAtMs マークなので、本 worker が途中停止しても取りこぼさず、
         // 反映済みの日を再アップロードして Spark 20K writes/日の枠を浪費することもない
         val fsFailed = repo.flushUnuploaded()
-        if (fsFailed > 0) Log.w(TAG, "initial Firestore flush 失敗 $fsFailed 件 (次回 sync で再試行)")
+        if (fsFailed > 0) SyncDiagnostics.record(applicationContext, "initial_firestore_flush_failed")
 
-        return Result.success()
+        return if (failed > 0 || fsFailed > 0) Result.retry() else Result.success()
     }
 
     companion object {

@@ -7,6 +7,8 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+internal const val MARK_UPLOADED_QUERY = "UPDATE daily_snapshot SET uploadedAtMs = :uploadedAtMs WHERE date = :date AND syncedAtMs = :syncedAtMs AND uploadedAtMs IS NULL"
+
 /**
  * ダッシュボード用 Room キャッシュへの read/write 入口。書き込みは upsert (REPLACE) に倒し、
  * `HealthSyncWorker` が冪等に再投入できる前提にする。
@@ -48,8 +50,8 @@ interface DashboardDao {
     suspend fun unuploadedSnapshots(): List<DailySnapshotEntity>
 
     // IN 句は SQLite の変数上限 (999) があるので呼び出し側で chunk する
-    @Query("UPDATE daily_snapshot SET uploadedAtMs = :uploadedAtMs WHERE date IN (:dates)")
-    suspend fun markUploaded(dates: List<String>, uploadedAtMs: Long)
+    @Query(MARK_UPLOADED_QUERY)
+    suspend fun markUploaded(date: String, syncedAtMs: Long, uploadedAtMs: Long): Int
 
     // Resync (HC を正とする全再読) の再開判定用: この時刻以降にクリーン読みで確定した日
     @Query("SELECT date FROM daily_snapshot WHERE verifiedAtMs >= :sinceMs")

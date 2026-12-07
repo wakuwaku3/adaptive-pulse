@@ -12,6 +12,7 @@ while IFS= read -r f; do
   case "$f" in
     README.md | */README.md) ;;        # stock: プロジェクト概要
     CLAUDE.md | */CLAUDE.md) ;;         # stock: repo ルール stub
+    AGENTS.md | */AGENTS.md) ;;         # stock: agent instructions
     .claude/*) ;;                      # stock: 開発ルール等
     docs/stock/*) ;;                   # stock: 確定ドキュメント
     docs/notes/*) ;;                   # flow: 検討経緯・ジャーナル
@@ -20,7 +21,7 @@ while IFS= read -r f; do
 done < <(git ls-files --cached --others --exclude-standard -- '*.md' 2>/dev/null)
 
 if [ -n "$stray" ]; then
-  echo "ドキュメント配置違反: .md は stock(README / CLAUDE.md / .claude/ / docs/stock/) か flow(docs/notes/) に置くこと:" >&2
+  echo "ドキュメント配置違反: .md は stock(README / CLAUDE.md / AGENTS.md / .claude/ / docs/stock/) か flow(docs/notes/) に置くこと:" >&2
   printf '%s' "$stray" >&2
   exit 2
 fi

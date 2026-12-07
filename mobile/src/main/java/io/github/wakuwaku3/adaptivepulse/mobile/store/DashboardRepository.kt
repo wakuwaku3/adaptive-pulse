@@ -110,12 +110,12 @@ class DashboardRepository(private val context: Context) {
         zone: ZoneId = ZoneId.systemDefault(),
         appSessionsForDate: List<SessionRecord> = emptyList(),
         ageYears: Int = 39,
-    ) {
+    ): Boolean {
         if (!hc.available) {
             Log.i(TAG, "HC 利用不可なので sync skip")
-            return
+            return false
         }
-        val snapshot = hc.readSnapshot(date, zone) ?: return
+        val snapshot = hc.readSnapshot(date, zone) ?: return false
         val dateStr = date.format(DateTimeFormatter.ISO_LOCAL_DATE)
         if (snapshot.readFailed) {
             // レート制限・一時障害の巻き添えで正しいキャッシュを潰さない。行が無い日だけ
@@ -125,7 +125,7 @@ class DashboardRepository(private val context: Context) {
             } else if (!snapshot.record.isEmpty) {
                 Log.i(TAG, "HC 読み取りに失敗を含むため $dateStr は部分データで上書きしない")
             }
-            return
+            return false
         }
         val verifiedAtMs = System.currentTimeMillis()
         if (snapshot.record.isEmpty) {
@@ -135,7 +135,7 @@ class DashboardRepository(private val context: Context) {
                 snapshot.record.toEntity(syncedAtMs = verifiedAtMs, verifiedAtMs = verifiedAtMs),
             )
             METRIC_KEYS.forEach { dao.replaceMetricBySource(dateStr, it, emptyList()) }
-            return
+            return true
         }
         val (from, to) = zonedRangeOfDay(date, zone)
         val hcSessions = hc.readExerciseSessions(from, to)
@@ -202,6 +202,7 @@ class DashboardRepository(private val context: Context) {
             }
             if (sessions.isNotEmpty()) dao.upsertExerciseSessions(sessions)
         }
+        return true
     }
 
     /**
@@ -244,22 +245,18 @@ class DashboardRepository(private val context: Context) {
     suspend fun flushUnuploaded(nowMs: Long = System.currentTimeMillis()): Int {
         val pending = dao.unuploadedSnapshots()
         if (pending.isEmpty()) return 0
-        val succeeded = mutableListOf<String>()
-        var failed = 0
-        pending.forEach { entity ->
-            // クリーン読みで検証済み (verifiedAtMs 有り) の行は空でも上書きする:
-            // HC 側で削除されたデータを Firestore にも伝播させるため。検証なしの空
-            // (読み取り失敗時のマーカー) は従来通り skip される
-            val ok = FirestoreSync.upsertDailyHealth(
-                entity.toRecord(),
-                allowEmpty = entity.verifiedAtMs != null,
-            )
-            if (ok) succeeded += entity.date else failed++
+        var succeeded = 0
+        for (entity in pending) {
+            val ok = FirestoreSync.upsertDailyHealth(entity.toRecord(), allowEmpty = entity.verifiedAtMs != null)
+            if (!ok) {
+                Log.w(TAG, "Firestore flush failed; remaining rows will be retried")
+                return 1
+            }
+            dao.markUploaded(entity.date, entity.syncedAtMs, nowMs)
+            succeeded++
         }
-        // SQLite の IN 句変数上限 (999) を超えないよう分割して UPDATE する
-        succeeded.chunked(500).forEach { dao.markUploaded(it, nowMs) }
-        Log.i(TAG, "Firestore flush: ${succeeded.size}/${pending.size} 反映 (失敗 $failed)")
-        return failed
+        Log.i(TAG, "Firestore flush: $succeeded/${pending.size} reflected")
+        return 0
     }
 
     private fun rangeOfDay(date: LocalDate, zone: ZoneId): Pair<Long, Long> {

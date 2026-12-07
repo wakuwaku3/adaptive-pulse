@@ -2,6 +2,11 @@ package io.github.wakuwaku3.adaptivepulse.mobile.health
 
 import android.content.Context
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.github.wakuwaku3.adaptivepulse.mobile.settings.PhoneSettingsRepository
@@ -26,34 +31,51 @@ class HealthSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val reason = inputData.getString(KEY_REASON) ?: "unknown"
+        SyncDiagnostics.record(applicationContext, "sync_start reason=$reason attempt=$runAttemptCount id=$id")
+        try {
+            val result = withTimeoutOrNull(8 * 60_000L) {
+                DashboardSyncManager.syncMutex.withLock { sync() }
+            } ?: Result.retry().also { SyncDiagnostics.record(applicationContext, "sync_timeout reason=$reason id=$id") }
+            SyncDiagnostics.record(applicationContext, "sync_end reason=$reason result=${result.javaClass.simpleName} id=$id")
+            return result
+        } catch (e: CancellationException) {
+            SyncDiagnostics.record(applicationContext, "sync_cancelled reason=$reason id=$id", e)
+            throw e
+        } catch (e: Exception) {
+            SyncDiagnostics.record(applicationContext, "sync_unexpected_failure reason=$reason id=$id", e)
+            return Result.retry()
+        }
+    }
+
+    private suspend fun sync(): Result {
         val source = HealthDataSource(applicationContext)
         if (!source.available) {
-            Log.i(TAG, "HC 利用不可なので sync skip")
+            SyncDiagnostics.record(applicationContext, "health_connect_unavailable")
             return Result.success()
         }
         val granted = source.grantedPermissions()
         if (granted.isEmpty()) {
-            Log.i(TAG, "HC 権限なし → sync skip")
+            SyncDiagnostics.record(applicationContext, "health_permissions_missing")
             return Result.success()
         }
 
         if (inputData.getString(KEY_REASON) == "periodic" &&
             HealthDataSource.PERMISSION_BACKGROUND !in granted
         ) {
-            Log.w(TAG, "HC バックグラウンド読み取り権限なし → sync skip")
+            SyncDiagnostics.record(applicationContext, "health_background_permission_missing")
             return Result.success()
         }
 
         val today = LocalDate.now()
-        runCatching { runNormalSync(applicationContext, today) }
-            .onFailure {
-                Log.w(TAG, "Room 同期失敗", it)
-                return Result.retry()
-            }
+        val healthOk = syncResult { runNormalSync(applicationContext, today) }
+            .onFailure { SyncDiagnostics.record(applicationContext, "health_sync_failed", it) }
+            .getOrDefault(false)
+        if (!healthOk) SyncDiagnostics.record(applicationContext, "health_read_incomplete")
 
         // ファイル更新はネットワーク同期に先行させる。
-        val exportFailed = runCatching { HealthDataExporter(applicationContext).exportToConfiguredLocation() }
-            .onFailure { Log.w(TAG, "export ファイル更新失敗", it) }
+        val exportFailed = syncResult { HealthDataExporter(applicationContext).exportToConfiguredLocation() }
+            .onFailure { SyncDiagnostics.record(applicationContext, "export_failed", it) }
             .isFailure
 
         // Firestore は日次集約のみ。Room から派生して upload する (HC 二重読み込みを避ける)。
@@ -61,15 +83,20 @@ class HealthSyncWorker(
         // 分の取りこぼしもここ (1h 周期 + 前景化) が拾って回復する
         val repo = DashboardRepository(applicationContext)
         val fsFailed = repo.flushUnuploaded()
+        if (fsFailed > 0) SyncDiagnostics.record(applicationContext, "firestore_flush_failed")
+        val pendingSessions = PhoneSync.syncPendingSessions(applicationContext)
+        if (pendingSessions > 0) SyncDiagnostics.record(applicationContext, "session_flush_failed pending=$pendingSessions")
 
         val records = repo.snapshotsAsRecords(DashboardSyncManager.NORMAL_WINDOW_DAYS, today)
+        var totalWriteFailed = false
         records.forEach { record ->
             // 自前 TDEE を HC に master として書き戻す (docs/stock/health-data-export.md)。
             // clientRecordId で冪等 upsert なので 8 日窓を毎回回しても積み上がらない
             record.tdeeKcal?.let { tdee ->
-                source.writeDailyTotalCalories(LocalDate.parse(record.date), tdee)
+                if (!source.writeDailyTotalCalories(LocalDate.parse(record.date), tdee)) totalWriteFailed = true
             }
         }
+        if (totalWriteFailed) SyncDiagnostics.record(applicationContext, "health_total_write_failed")
         // 直近の RHR を SessionConfig.restingBpm に反映 (Karvonen 入力として日々変動を吸収)
         syncRestingBpm(records.firstNotNullOfOrNull { it.restingHeartRateBpm })
         // 最新実測体重を SessionConfig.weightKg に反映 (watch のカロリー推定入力。
@@ -80,14 +107,14 @@ class HealthSyncWorker(
         )
 
         Log.i(TAG, "sync 完了 (${records.size} days, firestore failed=$fsFailed)")
-        return if (fsFailed > 0 || exportFailed) Result.retry() else Result.success()
+        return if (!healthOk || fsFailed > 0 || pendingSessions > 0 || totalWriteFailed || exportFailed) Result.retry() else Result.success()
     }
 
     private suspend fun syncWeightKg(latestWeightKg: Double?) {
         if (latestWeightKg == null) return
         // SessionConfig の require レンジ (30..250) を外れる値は無視。HC 側の異常値ガード
         if (latestWeightKg !in 30.0..250.0) {
-            Log.w(TAG, "HC 体重が想定レンジ外: $latestWeightKg → 反映スキップ")
+            SyncDiagnostics.record(applicationContext, "health_weight_out_of_range")
             return
         }
         val current = PhoneSettingsRepository(applicationContext).loadDocument().toSessionConfig()
@@ -100,7 +127,7 @@ class HealthSyncWorker(
         if (latestRhr == null) return
         // SessionConfig の require レンジ (30..120) を外れる値は無視。HC 側の異常値ガード
         if (latestRhr !in 30..120) {
-            Log.w(TAG, "HC RHR が想定レンジ外: $latestRhr → 反映スキップ")
+            SyncDiagnostics.record(applicationContext, "health_resting_heart_rate_out_of_range")
             return
         }
         val current = PhoneSettingsRepository(applicationContext).loadDocument().toSessionConfig()
