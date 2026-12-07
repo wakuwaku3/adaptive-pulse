@@ -2,6 +2,8 @@ package io.github.wakuwaku3.adaptivepulse.mobile.sync
 
 import android.net.Uri
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.MessageEvent
@@ -61,7 +63,7 @@ class PhoneSyncService : WearableListenerService() {
                     SessionLiveSnapshot.serializer(),
                     it.toString(Charsets.UTF_8),
                 )
-            }.onFailure { e -> Log.w(TAG, "live DataItem の解釈に失敗", e) }.getOrNull()
+            }.onFailure { e -> SyncDiagnostics.record(applicationContext, "watch_live_decode_failed", e) }.getOrNull()
         } ?: return
         // snapshot は ~1Hz で届くため、セッション出現 (無→有) のときだけ
         // 進行中 workout の自動終了を評価する (毎 tick のファイル読みを避ける)
@@ -81,13 +83,14 @@ class PhoneSyncService : WearableListenerService() {
                     SessionRecord.serializer(),
                     it.toString(Charsets.UTF_8),
                 )
-            }.onFailure { e -> Log.w(TAG, "セッション DataItem の解釈に失敗", e) }.getOrNull()
+            }.onFailure { e -> SyncDiagnostics.record(applicationContext, "watch_session_decode_failed", e) }.getOrNull()
         } ?: return
 
         runBlocking {
             PendingSessionStore(applicationContext).save(record)
             // 永続キューに乗ったので DataItem は削除してよい (受領 ack)
-            runCatching { Wearable.getDataClient(applicationContext).deleteDataItems(uri).await() }
+            syncResult { Wearable.getDataClient(applicationContext).deleteDataItems(uri).await() }
+                .onFailure { SyncDiagnostics.record(applicationContext, "watch_session_ack_failed", it) }
             val remaining = PhoneSync.syncPendingSessions(applicationContext)
             Log.i(TAG, "セッション受信: ${record.id} (未同期 $remaining 件)")
             // live イベントを取り逃した場合の安全網 (完了レコードでも workout を自動終了)
@@ -102,7 +105,7 @@ class PhoneSyncService : WearableListenerService() {
                     LibraryDocument.serializer(),
                     it.toString(Charsets.UTF_8),
                 )
-            }.onFailure { e -> Log.w(TAG, "ライブラリ DataItem の解釈に失敗", e) }.getOrNull()
+            }.onFailure { e -> SyncDiagnostics.record(applicationContext, "watch_library_decode_failed", e) }.getOrNull()
         } ?: return
 
         runBlocking {
@@ -121,7 +124,7 @@ class PhoneSyncService : WearableListenerService() {
                     SettingsDocument.serializer(),
                     it.toString(Charsets.UTF_8),
                 )
-            }.onFailure { e -> Log.w(TAG, "設定 DataItem の解釈に失敗", e) }.getOrNull()
+            }.onFailure { e -> SyncDiagnostics.record(applicationContext, "watch_settings_decode_failed", e) }.getOrNull()
         } ?: return
 
         runBlocking {

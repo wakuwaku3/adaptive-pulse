@@ -59,7 +59,7 @@ class InitialSyncWorker(
     private suspend fun sync(): Result {
         val source = HealthDataSource(applicationContext)
         if (!source.available || source.grantedPermissions().isEmpty()) {
-            Log.i(TAG, "HC 不可 or 権限なし → initial sync skip")
+            SyncDiagnostics.record(applicationContext, "initial_health_unavailable_or_permissions_missing")
             return Result.success()
         }
         val repo = DashboardRepository(applicationContext)
@@ -101,7 +101,7 @@ class InitialSyncWorker(
         // 行単位の uploadedAtMs マークなので、本 worker が途中停止しても取りこぼさず、
         // 反映済みの日を再アップロードして Spark 20K writes/日の枠を浪費することもない
         val fsFailed = repo.flushUnuploaded()
-        if (fsFailed > 0) Log.w(TAG, "initial Firestore flush 失敗 $fsFailed 件 (次回 sync で再試行)")
+        if (fsFailed > 0) SyncDiagnostics.record(applicationContext, "initial_firestore_flush_failed")
 
         return if (failed > 0 || fsFailed > 0) Result.retry() else Result.success()
     }

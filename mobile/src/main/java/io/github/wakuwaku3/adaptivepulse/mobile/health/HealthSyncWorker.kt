@@ -114,7 +114,7 @@ class HealthSyncWorker(
         if (latestWeightKg == null) return
         // SessionConfig の require レンジ (30..250) を外れる値は無視。HC 側の異常値ガード
         if (latestWeightKg !in 30.0..250.0) {
-            Log.w(TAG, "HC 体重が想定レンジ外: $latestWeightKg → 反映スキップ")
+            SyncDiagnostics.record(applicationContext, "health_weight_out_of_range")
             return
         }
         val current = PhoneSettingsRepository(applicationContext).loadDocument().toSessionConfig()
@@ -127,7 +127,7 @@ class HealthSyncWorker(
         if (latestRhr == null) return
         // SessionConfig の require レンジ (30..120) を外れる値は無視。HC 側の異常値ガード
         if (latestRhr !in 30..120) {
-            Log.w(TAG, "HC RHR が想定レンジ外: $latestRhr → 反映スキップ")
+            SyncDiagnostics.record(applicationContext, "health_resting_heart_rate_out_of_range")
             return
         }
         val current = PhoneSettingsRepository(applicationContext).loadDocument().toSessionConfig()

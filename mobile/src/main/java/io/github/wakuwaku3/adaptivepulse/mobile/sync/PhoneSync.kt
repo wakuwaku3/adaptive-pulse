@@ -2,6 +2,8 @@ package io.github.wakuwaku3.adaptivepulse.mobile.sync
 
 import android.content.Context
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
 import com.google.android.gms.wearable.PutDataRequest
 import com.google.android.gms.wearable.Wearable
 import io.github.wakuwaku3.adaptivepulse.core.SessionConfig
@@ -19,7 +21,7 @@ private const val TAG = "AdaptivePulse"
 private const val MAX_PENDING = 500
 
 /** watch から受信して Firestore 未反映のセッション記録の永続キュー */
-class PendingSessionStore(context: Context) {
+class PendingSessionStore(private val context: Context) {
 
     private val dir = File(context.filesDir, "pending-sessions").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true }
@@ -35,7 +37,7 @@ class PendingSessionStore(context: Context) {
         dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { file ->
             runCatching {
                 json.decodeFromString(SessionRecord.serializer(), file.readText())
-            }.getOrNull()
+            }.onFailure { SyncDiagnostics.record(context, "pending_session_decode_failed", it) }.getOrNull()
         }
 
     fun delete(id: String) {
@@ -96,14 +98,14 @@ object PhoneSync {
     }
 
     suspend fun putSettingsToWatch(context: Context, doc: SettingsDocument) {
-        runCatching {
+        syncResult {
             val request = PutDataRequest.create(SyncPaths.SETTINGS).apply {
                 data = json.encodeToString(SettingsDocument.serializer(), doc)
                     .toByteArray(Charsets.UTF_8)
                 setUrgent()
             }
             Wearable.getDataClient(context).putDataItem(request).await()
-        }.onFailure { Log.w(TAG, "watch への設定送信に失敗", it) }
+        }.onFailure { SyncDiagnostics.record(context, "watch_settings_send_failed", it) }
     }
 
     /**
@@ -141,13 +143,13 @@ object PhoneSync {
     }
 
     suspend fun putLibraryToWatch(context: Context, doc: LibraryDocument) {
-        runCatching {
+        syncResult {
             val request = PutDataRequest.create(SyncPaths.LIBRARY).apply {
                 data = json.encodeToString(LibraryDocument.serializer(), doc)
                     .toByteArray(Charsets.UTF_8)
                 setUrgent()
             }
             Wearable.getDataClient(context).putDataItem(request).await()
-        }.onFailure { Log.w(TAG, "watch へのライブラリ送信に失敗", it) }
+        }.onFailure { SyncDiagnostics.record(context, "watch_library_send_failed", it) }
     }
 }
