@@ -11,6 +11,12 @@ import io.github.wakuwaku3.adaptivepulse.core.sync.DailyHealthRecord
 import io.github.wakuwaku3.adaptivepulse.core.sync.SessionRecord
 import io.github.wakuwaku3.adaptivepulse.core.sync.SettingsDocument
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
+import com.google.android.gms.tasks.Task
+import java.io.IOException
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import com.google.firebase.FirebaseApp
 import kotlinx.serialization.json.Json
 
 private const val TAG = "AdaptivePulse"
@@ -24,13 +30,18 @@ object FirestoreSync {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun uid(): String? = runCatching {
-        FirebaseAuth.getInstance().currentUser?.uid
-    }.getOrNull()
+    private fun logSyncFailure(error: Throwable) {
+        syncResult { SyncDiagnostics.record(FirebaseApp.getInstance().applicationContext, "firestore_request_failed", error) }
+            .onFailure { Log.e(TAG, "Could not record Firestore failure", it) }
+    }
 
-    private fun db(): FirebaseFirestore? = runCatching {
+    private fun uid(): String? = syncResult {
+        FirebaseAuth.getInstance().currentUser?.uid
+    }.onFailure { logSyncFailure(it) }.getOrNull()
+
+    private fun db(): FirebaseFirestore? = syncResult {
         FirebaseFirestore.getInstance()
-    }.getOrNull()
+    }.onFailure { logSyncFailure(it) }.getOrNull()
 
     private fun userDoc(uid: String) = db()?.collection("users")?.document(uid)
 
@@ -39,7 +50,7 @@ object FirestoreSync {
         val uid = uid() ?: return false
         val db = db() ?: return false
         val ref = userDoc(uid) ?: return false
-        return runCatching {
+        return syncResult {
             db.runTransaction { tx ->
                 val snap = tx.get(ref)
                 @Suppress("UNCHECKED_CAST")
@@ -56,57 +67,57 @@ object FirestoreSync {
                     ),
                 )
                 null
-            }.await()
+            }.awaitSync()
             true
-        }.onFailure { Log.w(TAG, "ユーザープロファイルの upsert に失敗", it) }
+        }.onFailure { logSyncFailure(it) }
             .getOrDefault(false)
     }
 
     suspend fun uploadSession(record: SessionRecord): Boolean {
         val uid = uid() ?: return false
         val ref = userDoc(uid)?.collection("sessions")?.document(record.id) ?: return false
-        return runCatching {
+        return syncResult {
             ref.set(
                 mapOf(
                     "startedAtMs" to record.startedAtMs,
                     "json" to json.encodeToString(SessionRecord.serializer(), record),
                 ),
-            ).await()
+            ).awaitSync()
             true
-        }.onFailure { Log.w(TAG, "セッションのアップロードに失敗: ${record.id}", it) }
+        }.onFailure { logSyncFailure(it) }
             .getOrDefault(false)
     }
 
     suspend fun listSessions(limit: Int = 100): List<SessionRecord>? {
         val uid = uid() ?: return null
         val col = userDoc(uid)?.collection("sessions") ?: return null
-        return runCatching {
+        return syncResult {
             col.orderBy("startedAtMs", Query.Direction.DESCENDING)
                 .limit(limit.toLong())
-                .get().await().documents
+                .get().awaitSync().documents
                 .mapNotNull { doc ->
                     doc.getString("json")?.let {
-                        runCatching {
+                        syncResult {
                             json.decodeFromString(SessionRecord.serializer(), it)
-                        }.getOrNull()
+                        }.onFailure { logSyncFailure(it) }.getOrNull()
                     }
                 }
-        }.onFailure { Log.w(TAG, "履歴の取得に失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
 
     /** 筋トレ記録の upsert。進行中も同一 doc を上書きする (セット入力毎の永続化) */
     suspend fun uploadWorkout(record: WorkoutRecord): Boolean {
         val uid = uid() ?: return false
         val ref = userDoc(uid)?.collection("workouts")?.document(record.id) ?: return false
-        return runCatching {
+        return syncResult {
             ref.set(
                 mapOf(
                     "startedAtMs" to record.startedAtMs,
                     "json" to json.encodeToString(WorkoutRecord.serializer(), record),
                 ),
-            ).await()
+            ).awaitSync()
             true
-        }.onFailure { Log.w(TAG, "workout のアップロードに失敗: ${record.id}", it) }
+        }.onFailure { logSyncFailure(it) }
             .getOrDefault(false)
     }
 
@@ -117,25 +128,25 @@ object FirestoreSync {
     suspend fun putStrengthCatalog(doc: StrengthCatalog): Boolean {
         val uid = uid() ?: return false
         val ref = userDoc(uid)?.collection("strengthCatalog")?.document("current") ?: return false
-        return runCatching {
+        return syncResult {
             ref.set(
                 mapOf(
                     "updatedAtMs" to doc.updatedAtMs,
                     "json" to json.encodeToString(StrengthCatalog.serializer(), doc),
                 ),
-            ).await()
+            ).awaitSync()
             true
-        }.onFailure { Log.w(TAG, "strengthCatalog の書き込みに失敗 (LWW 拒否含む)", it) }
+        }.onFailure { logSyncFailure(it) }
             .getOrDefault(false)
     }
 
     suspend fun getSettings(): SettingsDocument? {
         val uid = uid() ?: return null
         val ref = userDoc(uid)?.collection("settings")?.document("current") ?: return null
-        return runCatching {
-            ref.get().await().getString("json")
+        return syncResult {
+            ref.get().awaitSync().getString("json")
                 ?.let { json.decodeFromString(SettingsDocument.serializer(), it) }
-        }.onFailure { Log.w(TAG, "設定の取得に失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
 
     /**
@@ -146,49 +157,51 @@ object FirestoreSync {
     suspend fun putSettings(doc: SettingsDocument): SettingsDocument? {
         val uid = uid() ?: return null
         val ref = userDoc(uid)?.collection("settings")?.document("current") ?: return null
-        val putResult = runCatching {
+        val putResult = syncResult {
             ref.set(
                 mapOf(
                     "updatedAtMs" to doc.updatedAtMs,
                     "json" to json.encodeToString(SettingsDocument.serializer(), doc),
                 ),
-            ).await()
+            ).awaitSync()
         }
         if (putResult.isSuccess) return doc
-        Log.i(TAG, "設定の書き込み失敗 (LWW 拒否含む) → サーバ値を読み直す", putResult.exceptionOrNull())
-        return runCatching {
-            ref.get().await().getString("json")
+        putResult.exceptionOrNull()?.let(::logSyncFailure)
+        Log.i(TAG, "設定の書き込み失敗 (LWW 拒否含む) → サーバ値を読み直す")
+        return syncResult {
+            ref.get().awaitSync().getString("json")
                 ?.let { json.decodeFromString(SettingsDocument.serializer(), it) }
-        }.onFailure { Log.w(TAG, "サーバ設定の読み直しに失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
 
     suspend fun getLibrary(): LibraryDocument? {
         val uid = uid() ?: return null
         val ref = userDoc(uid)?.collection("library")?.document("current") ?: return null
-        return runCatching {
-            ref.get().await().getString("json")
+        return syncResult {
+            ref.get().awaitSync().getString("json")
                 ?.let { json.decodeFromString(LibraryDocument.serializer(), it) }
-        }.onFailure { Log.w(TAG, "ライブラリの取得に失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
 
     /** LWW でライブラリを書く。settings/current と同じ規約 (拒否 = 自分が古い → 読み直し) */
     suspend fun putLibrary(doc: LibraryDocument): LibraryDocument? {
         val uid = uid() ?: return null
         val ref = userDoc(uid)?.collection("library")?.document("current") ?: return null
-        val putResult = runCatching {
+        val putResult = syncResult {
             ref.set(
                 mapOf(
                     "updatedAtMs" to doc.updatedAtMs,
                     "json" to json.encodeToString(LibraryDocument.serializer(), doc),
                 ),
-            ).await()
+            ).awaitSync()
         }
         if (putResult.isSuccess) return doc
-        Log.i(TAG, "ライブラリの書き込み失敗 (LWW 拒否含む) → サーバ値を読み直す", putResult.exceptionOrNull())
-        return runCatching {
-            ref.get().await().getString("json")
+        putResult.exceptionOrNull()?.let(::logSyncFailure)
+        Log.i(TAG, "ライブラリの書き込み失敗 (LWW 拒否含む) → サーバ値を読み直す")
+        return syncResult {
+            ref.get().awaitSync().getString("json")
                 ?.let { json.decodeFromString(LibraryDocument.serializer(), it) }
-        }.onFailure { Log.w(TAG, "サーバライブラリの読み直しに失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
 
     /**
@@ -207,15 +220,15 @@ object FirestoreSync {
         }
         val uid = uid() ?: return false
         val ref = userDoc(uid)?.collection("dailyMetrics")?.document(record.date) ?: return false
-        return runCatching {
+        return syncResult {
             ref.set(
                 mapOf(
                     "date" to record.date,
                     "json" to json.encodeToString(DailyHealthRecord.serializer(), record),
                 ),
-            ).await()
+            ).awaitSync()
             true
-        }.onFailure { Log.w(TAG, "dailyMetrics の upsert に失敗: ${record.date}", it) }
+        }.onFailure { logSyncFailure(it) }
             .getOrDefault(false)
     }
 
@@ -223,17 +236,23 @@ object FirestoreSync {
     suspend fun listDailyHealth(from: String, to: String): List<DailyHealthRecord>? {
         val uid = uid() ?: return null
         val col = userDoc(uid)?.collection("dailyMetrics") ?: return null
-        return runCatching {
+        return syncResult {
             col.whereGreaterThanOrEqualTo("date", from)
                 .whereLessThanOrEqualTo("date", to)
-                .get().await().documents
+                .get().awaitSync().documents
                 .mapNotNull { doc ->
                     doc.getString("json")?.let {
-                        runCatching {
+                        syncResult {
                             json.decodeFromString(DailyHealthRecord.serializer(), it)
-                        }.getOrNull()
+                        }.onFailure { logSyncFailure(it) }.getOrNull()
                     }
                 }
-        }.onFailure { Log.w(TAG, "dailyMetrics の取得に失敗", it) }.getOrNull()
+        }.onFailure { logSyncFailure(it) }.getOrNull()
     }
+}
+
+private suspend fun <T> Task<T>.awaitSync(): T {
+    val result = withTimeoutOrNull(20_000L) { Pair(Unit, await()) }
+        ?: throw IOException("Firestore request timed out")
+    return result.second
 }

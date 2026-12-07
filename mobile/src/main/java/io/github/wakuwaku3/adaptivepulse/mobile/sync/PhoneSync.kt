@@ -51,15 +51,15 @@ object PhoneSync {
     /** 未反映キューを Firestore に送る。返り値は残件数 */
     suspend fun syncPendingSessions(context: Context): Int {
         val store = PendingSessionStore(context)
-        var remaining = 0
-        store.list().forEach { record ->
+        val pending = store.list()
+        for ((index, record) in pending.withIndex()) {
             if (FirestoreSync.uploadSession(record)) {
                 store.delete(record.id)
             } else {
-                remaining++
+                return pending.size - index
             }
         }
-        return remaining
+        return 0
     }
 
     /**

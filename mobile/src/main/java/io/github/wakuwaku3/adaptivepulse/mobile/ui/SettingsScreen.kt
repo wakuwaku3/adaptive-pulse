@@ -52,6 +52,7 @@ fun SettingsScreen(
     onRequestBackgroundRead: () -> Unit,
     onHealthConnectToggle: (Boolean) -> Unit,
     onHealthConnectResync: () -> Unit,
+    onShareSyncDiagnostics: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -111,6 +112,15 @@ fun SettingsScreen(
                 onPathChange = onExportPathChange,
                 onFileNameChange = onExportFileNameChange,
             )
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("SYNC DIAGNOSTICS", style = MaterialTheme.typography.titleSmall)
+                    Text("Diagnostic events are retained on this device for at least 30 days.")
+                    TextButton(onClick = onShareSyncDiagnostics) { Text("Share diagnostic log") }
+                }
+            }
         }
         item {
             HealthConnectCard(

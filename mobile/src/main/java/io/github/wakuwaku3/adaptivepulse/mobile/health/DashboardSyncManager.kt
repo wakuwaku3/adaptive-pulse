@@ -2,6 +2,9 @@ package io.github.wakuwaku3.adaptivepulse.mobile.health
 
 import android.content.Context
 import android.util.Log
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
+import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
+import kotlinx.coroutines.sync.Mutex
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -25,6 +28,7 @@ private const val TAG = "AdaptivePulse"
  *  - [cancelAll]: HC 連携を切ったときに全停止
  */
 object DashboardSyncManager {
+    internal val syncMutex = Mutex()
 
     const val WORK_PERIODIC = "dashboard-sync-periodic"
     const val WORK_FOREGROUND = "dashboard-sync-foreground"
@@ -129,18 +133,31 @@ object DashboardSyncManager {
 }
 
 /** 通常同期 (periodic + foreground 共通) のロジックを 1 か所に集約 */
-internal suspend fun runNormalSync(context: Context, today: LocalDate = LocalDate.now()) {
+internal suspend fun runNormalSync(context: Context, today: LocalDate = LocalDate.now()): Boolean {
     val repo = DashboardRepository(context)
     // TDEE 再計算で自社 HIIT セッションを使うので、ループ前に 1 回だけ集める
     val sessionsByDate = repo.loadAppSessionsByDate()
     // 過去 7 日 (今日含む) を Room へ。HR/Vital 時系列は当日 + 昨日のみに絞る (容量制御)
-    (0 until DashboardSyncManager.NORMAL_WINDOW_DAYS).forEach { offset ->
-        val day = today.minusDays(offset.toLong())
-        val withTimeSeries = offset <= 1 // 今日 + 昨日
-        val daySessions = sessionsByDate[day.toString()].orEmpty()
-        runCatching {
-            repo.syncDay(day, includeTimeSeries = withTimeSeries, appSessionsForDate = daySessions)
-        }.onFailure { Log.w(TAG, "syncDay 失敗: $day", it) }
+    val preferences = context.getSharedPreferences("health-sync-progress", Context.MODE_PRIVATE)
+    val checkpoint = preferences.getString("last-successful-date", null)?.let {
+        runCatching { LocalDate.parse(it) }.getOrNull()
     }
+    val window = syncWindow(today, checkpoint)
+    var failed = false
+    window.days.forEach { day ->
+        val offset = java.time.temporal.ChronoUnit.DAYS.between(day, today)
+        val daySessions = sessionsByDate[day.toString()].orEmpty()
+        syncResult {
+            repo.syncDay(day, includeTimeSeries = offset <= 1, appSessionsForDate = daySessions)
+        }.onSuccess { if (!it) failed = true }
+            .onFailure { failed = true; SyncDiagnostics.record(context, "health_day_failed date=$day", it) }
+    }
+    if (!failed && !preferences.edit().putString("last-successful-date", window.checkpoint.toString()).commit()) {
+        failed = true
+        SyncDiagnostics.record(context, "health_checkpoint_write_failed")
+    }
+    if (window.hasMore) SyncDiagnostics.record(context, "health_catchup_remaining")
+
     repo.pruneOldTimeSeries(today)
+    return !failed && !window.hasMore
 }
