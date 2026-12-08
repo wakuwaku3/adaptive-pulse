@@ -1,17 +1,19 @@
 package io.github.wakuwaku3.adaptivepulse.mobile.health
 
 import android.content.Context
+import android.content.ComponentName
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
 import android.util.Log
 import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.SyncDiagnostics
 import io.github.wakuwaku3.adaptivepulse.mobile.diagnostics.syncResult
 import kotlinx.coroutines.sync.Mutex
 import androidx.work.Constraints
-import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkInfo
 import androidx.work.workDataOf
 import io.github.wakuwaku3.adaptivepulse.mobile.store.DashboardRepository
 import java.time.LocalDate
@@ -29,10 +31,12 @@ private const val TAG = "AdaptivePulse"
  */
 object DashboardSyncManager {
     internal val syncMutex = Mutex()
+    private val schedulingLock = Any()
 
     const val WORK_PERIODIC = "dashboard-sync-periodic"
     const val WORK_FOREGROUND = "dashboard-sync-foreground"
     const val WORK_INITIAL = "dashboard-sync-initial"
+    internal const val WORK_REGISTRATION = "dashboard-sync-registration"
 
     /** 通常同期で取り込む過去日数 (今日含む) */
     const val NORMAL_WINDOW_DAYS = 8
@@ -40,15 +44,58 @@ object DashboardSyncManager {
     /** 初回 backfill で取り込む過去日数。HC `READ_HEALTH_DATA_HISTORY` が許可されていないと 30 日で頭打ち */
     const val INITIAL_WINDOW_DAYS = 1825
 
-    fun enqueuePeriodic(context: Context) {
-        val request = PeriodicWorkRequestBuilder<HealthSyncWorker>(1, TimeUnit.HOURS)
-            .setInputData(workDataOf(HealthSyncWorker.KEY_REASON to "periodic"))
-            .build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            WORK_PERIODIC,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request,
-        )
+    // Stable, application-owned ID; WorkManager uses its own namespace on recent Android.
+    internal const val PERIODIC_JOB_ID = 742016
+
+    fun enqueuePeriodic(context: Context): Boolean = synchronized(schedulingLock) {
+        context.getSharedPreferences("health-sync-control", Context.MODE_PRIVATE)
+            .edit().putBoolean("enabled", true).apply()
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        val scheduled = syncResult {
+            val existing = scheduler.getPendingJob(PERIODIC_JOB_ID)
+            if (existing != null) {
+                val matches = existing.service == ComponentName(context, PeriodicHealthJobService::class.java)
+                if (!matches) SyncDiagnostics.record(context, "periodic_job_id_conflict")
+                matches
+            } else {
+                val request = JobInfo.Builder(PERIODIC_JOB_ID, ComponentName(context, PeriodicHealthJobService::class.java))
+                    .setPeriodic(TimeUnit.HOURS.toMillis(1))
+                    .setPersisted(true)
+                    .build()
+                scheduler.schedule(request) == JobScheduler.RESULT_SUCCESS
+            }
+        }.onFailure { SyncDiagnostics.record(context, "periodic_job_schedule_failed", it) }.getOrDefault(false)
+        if (scheduled) {
+            SyncDiagnostics.record(context, "periodic_job_scheduled")
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_PERIODIC)
+        } else {
+            SyncDiagnostics.record(context, "periodic_job_schedule_rejected")
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_REGISTRATION, ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<PeriodicRegistrationWorker>().build(),
+            )
+        }
+        scheduled
+    }
+
+    internal fun retryPeriodicIfEnabled(context: Context): Boolean = synchronized(schedulingLock) {
+        val control = context.getSharedPreferences("health-sync-control", Context.MODE_PRIVATE)
+        if (!control.getBoolean("enabled", false)) true else enqueuePeriodic(context)
+    }
+
+    /** Existing installations can migrate when an old periodic job starts without opening the UI. */
+    suspend fun migratePeriodicIfNeeded(context: Context) {
+        val control = context.getSharedPreferences("health-sync-control", Context.MODE_PRIVATE)
+        if (control.contains("enabled") && !control.getBoolean("enabled", false)) return
+        val oldActive = syncResult {
+            WorkManager.getInstance(context).getWorkInfosForUniqueWork(WORK_PERIODIC).get()
+                .any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.BLOCKED }
+        }.onFailure { SyncDiagnostics.record(context, "periodic_job_migration_failed", it) }.getOrDefault(false)
+        synchronized(schedulingLock) {
+            if (oldActive && (!control.contains("enabled") || control.getBoolean("enabled", false))) {
+                enqueuePeriodic(context)
+            }
+        }
     }
 
     /** 前景化で即時同期 1 回。既に走っていれば KEEP で重複しない */
@@ -118,9 +165,19 @@ object DashboardSyncManager {
         )
     }
 
-    fun cancelAll(context: Context) {
+    fun cancelAll(context: Context) = synchronized(schedulingLock) {
+        context.getSharedPreferences("health-sync-control", Context.MODE_PRIVATE)
+            .edit().putBoolean("enabled", false).apply()
+        syncResult {
+            val scheduler = context.getSystemService(JobScheduler::class.java)
+            val existing = scheduler.getPendingJob(PERIODIC_JOB_ID)
+            if (existing?.service == ComponentName(context, PeriodicHealthJobService::class.java)) {
+                scheduler.cancel(PERIODIC_JOB_ID)
+            }
+        }.onFailure { SyncDiagnostics.record(context, "periodic_job_cancel_failed", it) }
         WorkManager.getInstance(context).apply {
             cancelUniqueWork(WORK_PERIODIC)
+            cancelUniqueWork(WORK_REGISTRATION)
             cancelUniqueWork(WORK_FOREGROUND)
             cancelUniqueWork(WORK_INITIAL)
         }
@@ -133,9 +190,10 @@ object DashboardSyncManager {
 }
 
 /** 通常同期 (periodic + foreground 共通) のロジックを 1 か所に集約 */
-internal suspend fun runNormalSync(context: Context, today: LocalDate = LocalDate.now()): Boolean {
+internal suspend fun runNormalSync(context: Context, today: LocalDate, id: String): Boolean {
     val repo = DashboardRepository(context)
     // TDEE 再計算で自社 HIIT セッションを使うので、ループ前に 1 回だけ集める
+    SyncDiagnostics.record(context, "sync_stage id=$id stage=load_sessions")
     val sessionsByDate = repo.loadAppSessionsByDate()
     // 過去 7 日 (今日含む) を Room へ。HR/Vital 時系列は当日 + 昨日のみに絞る (容量制御)
     val preferences = context.getSharedPreferences("health-sync-progress", Context.MODE_PRIVATE)
@@ -145,6 +203,7 @@ internal suspend fun runNormalSync(context: Context, today: LocalDate = LocalDat
     val window = syncWindow(today, checkpoint)
     var failed = false
     window.days.forEach { day ->
+        SyncDiagnostics.record(context, "sync_stage id=$id stage=health_day date=$day")
         val offset = java.time.temporal.ChronoUnit.DAYS.between(day, today)
         val daySessions = sessionsByDate[day.toString()].orEmpty()
         syncResult {
@@ -158,6 +217,7 @@ internal suspend fun runNormalSync(context: Context, today: LocalDate = LocalDat
     }
     if (window.hasMore) SyncDiagnostics.record(context, "health_catchup_remaining")
 
+    SyncDiagnostics.record(context, "sync_stage id=$id stage=prune")
     repo.pruneOldTimeSeries(today)
     return !failed && !window.hasMore
 }

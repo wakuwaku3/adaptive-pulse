@@ -9,18 +9,23 @@ import androidx.lifecycle.lifecycleScope
 import io.github.wakuwaku3.adaptivepulse.mobile.health.DashboardSyncManager
 import io.github.wakuwaku3.adaptivepulse.mobile.health.HealthDataSource
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 private const val TAG = "AdaptivePulse"
 
 /**
  * アプリ前景化を検知して、ダッシュボード同期を即時実行する。
- * Periodic WorkManager は 1h 毎にしか走らないので、ユーザがアプリを開いた瞬間に
+ * 定期ジョブは実行時刻が保証されないため、ユーザがアプリを開いた瞬間に
  * 最新の HC データを Room へ落とすために必要。
  */
 class AdaptivePulseApplication : Application() {
+    private val migrationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
+        migrationScope.launch { DashboardSyncManager.migratePeriodicIfNeeded(this@AdaptivePulseApplication) }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 // HC 権限が無い段階では HealthSyncWorker 自身が skip する。

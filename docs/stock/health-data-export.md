@@ -78,11 +78,11 @@ revoke は Android Settings → Health Connect)。
 
 ## 同期パイプライン
 
-3 系統が同じ `HealthSyncWorker` を呼ぶ:
+各トリガーは共通の同期処理を呼ぶ:
 
 | トリガー | 範囲 | 用途 |
 |---|---|---|
-| Periodic 1h (WorkManager) | today + 過去 7 日 | バックグラウンドで「久々に開いた時の遅延」を抑える |
+| Periodic 1h (Android JobScheduler) | today + 過去 7 日 | バックグラウンドで「久々に開いた時の遅延」を抑える |
 | ProcessLifecycleOwner `ON_START` | today + 過去 7 日 | アプリ前景化時に Asken の最新入力を反映する |
 | pull-to-refresh / HC 連携初回 | today + 過去 7 日 | ユーザ操作 |
 | 初回限定 `InitialSyncWorker` | today + 過去 5 年 (1825 日) | インストール後 1 回だけ。`READ_HEALTH_DATA_HISTORY` 拒否時は HC 既定の 30 日に縮退 |
@@ -104,15 +104,18 @@ TDEE / exerciseExtra は本アプリがマスターで、どのモードでも `
 毎時同期はネットワークを必須とせず、HC 読み込み後にファイルを書き出してから Firestore を同期する。
 前景同期と遡及同期はネットワーク接続を待つ。バックグラウンド読み取りには Health Connect の
 `READ_HEALTH_DATA_IN_BACKGROUND` の許可が必要で、未許可・非対応時は定期同期をスキップする。
-設定画面で権限を再要求できる。定期 Work は `ExistingPeriodicWorkPolicy.UPDATE` で更新し、
-前景化時の one-time は `ExistingWorkPolicy.KEEP` で重複を防ぐ。各同期は共有ロックで直列化する。
+設定画面で権限を再要求できる。定期同期は OS の永続 `JobService` に直接登録し、
+その job が実行中である間だけ同期する。OS が停止した場合はコルーチンをキャンセルし再試行する。
+既存の WorkManager 定期ジョブは新ジョブの登録成功後に取り消す。前景化時の one-time は
+`ExistingWorkPolicy.KEEP` で重複を防ぐ。各同期は共有ロックで直列化する。Android は実行を
+遅延できるため、1 時間ちょうどでの実行は保証しない。
 
 読み取りの失敗を成功として扱わず再試行する。通常同期は直近 8 日に加えて、前回成功日の
 翌日から欠損期間を 1 回あたり最大 8 日ずつ再取得する。進捗の記録はこの仕組みを導入した後の
 初回成功時から始まるため、それ以前の欠損には設定画面の Resync を使う。送信済みマークは
 送信時の行バージョンと一致するときだけ付ける。Firestore の各操作には 20 秒の待機上限を設ける。
 
-同期の開始・終了・中断・失敗と例外の種類は端末のアプリ内ストレージに保存し、32 日より古い
+同期の開始・処理段階・終了・OS 停止理由・中断・失敗と例外の種類は端末のアプリ内ストレージに保存し、32 日より古い
 日別ログを新しいログの記録時に削除する。健康データ、アカウント ID、例外メッセージは記録しない。
 設定画面の「Share diagnostic log」で調査用に共有できる。アンインストール時にはログも削除される。
 
