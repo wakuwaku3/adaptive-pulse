@@ -3,6 +3,7 @@
 
     <!-- サーバー同期 (Firebase Auth / 同期 API) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- watch のセッション開始通知 + ライブ画面の自動起動。
          Android 13+ は通知に実行時許可、Android 14+ は full-screen intent にユーザ許可が要る -->
@@ -101,6 +102,11 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <service
+            android:name=".health.PeriodicHealthJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- watch からの履歴・設定・ライブ状態 + セッション開始 ping を受信する (Wearable Data Layer) -->
         <service
